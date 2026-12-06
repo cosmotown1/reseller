@@ -658,10 +658,32 @@ x-api-key: YOUR_API_KEY
 ```
 
 #### Parameters
-- **domain**: string — *required*. The fully qualified domain name to query registry information for.
+- **domain**: string — *required*. The fully qualified domain name to query information for.
+- **fromRegistry**: boolean — *optional*, default `false`. Send in the JSON body or as a query parameter (`?fromRegistry=true`). When `true`, the request is sent to the registry (EPP) and returns live registry data. When omitted or `false`, the response is built from our order records (see below).
 
+#### Default behavior (order records)
 
-#### Example response
+By default, Domain Info is served from our database and does not contact the registry. Use it for fast lookups. The response structure is the same as the registry response, but registry-only fields are empty:
+
+- `status` is `[]`, `contacts.administrative`, `contacts.technical`, and `contacts.billing` are `null`, `registrant` is `null`, `transferredAt` is `null`, `authInfoRequired` is `null`.
+- `result` is `null`.
+- `roid` is the registry ROID stored on the order. `name`, `nameServers`, `createdAt`, `expiresAt`, and `updatedAt` come from the order.
+- `classification` is `managed_here`.
+
+Which record is used, for the calling customer:
+
+- The domain is in the customer's product records: the response uses the latest order for the domain. If no order exists, it uses the product record: `roid` and `expiresAt` come from the product, `nameServers` is `[]`, and `createdAt` and `updatedAt` come from the product. If the latest order failed and was recovered, its retry order is returned.
+- The domain is not in product records, but the latest order is `completed`: the response uses that order.
+- The domain is not in product records and the latest order is not `completed` (for example `processing` or `failed`): HTTP `409` with `success: false` and `code: "REGISTRATION_NOT_COMPLETED"`. Retry after registration completes.
+- The domain is neither a product nor an order for this customer: HTTP `403` with `success: false` and `code: "UNAUTHORIZED_ACCESS"`.
+
+Use `fromRegistry=true` when you need the live registry state.
+
+#### Registry lookup (`fromRegistry=true`)
+
+Registry lookups are queued and wait up to 15 seconds for the result. Each customer can have at most 20 registry lookups pending at once. Above that limit, the API returns HTTP `429` with `code: "DOMAIN_INFO_RATE_LIMITED"`. Retry after a short delay. If the lookup has not finished in time, `success` is `true`, `data` is `null`, and `classification` is `unknown`. Call again to get the result. During a deployment, the default lookup still succeeds, but `fromRegistry=true` returns HTTP `503` with `code: "DEPLOYMENT_LOCKED"` until the deployment finishes.
+
+#### Example response (default, from order records)
 
 ```json
 {
@@ -669,13 +691,13 @@ x-api-key: YOUR_API_KEY
   "data": {
     "name": "example12470.com",
     "roid": "143845493_DOMAIN_COM-VRSN",
-    "status": [
-      {
-        "value": "ok",
-        "lang": "en"
-      }
-    ],
-    "contacts": {},
+    "status": [],
+    "registrant": null,
+    "contacts": {
+      "administrative": null,
+      "technical": null,
+      "billing": null
+    },
     "nameServers": [
       "NDNS1.COSMOTOWN.COM",
       "NDNS2.COSMOTOWN.COM"
@@ -683,15 +705,15 @@ x-api-key: YOUR_API_KEY
     "createdAt": "2026-06-24T04:40:59Z",
     "expiresAt": "2027-06-24T04:40:59Z",
     "updatedAt": "2026-06-24T04:40:59Z",
-    "authInfoRequired": false
+    "transferredAt": null,
+    "authInfoRequired": null
   },
-  "result": {
-    "code": 1000,
-    "message": "Command completed successfully"
-  },
+  "result": null,
   "classification": "managed_here"
 }
 ```
+
+#### Example response (`fromRegistry=true`)
 
 #### Example response (locked domain)
 
