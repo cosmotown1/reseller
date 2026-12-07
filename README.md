@@ -311,7 +311,7 @@ x-api-key: YOUR_API_KEY
 
 ```json
 {
-  "success": true,
+  "success": false,
   "result": [
     {
       "success": false,
@@ -324,6 +324,14 @@ x-api-key: YOUR_API_KEY
   ]
 }
 ```
+
+For a synchronous batch with at least one successful item and one failed item, the
+top-level `success` value is `true`, while the HTTP status is `207 Multi-Status`.
+Inspect each entry in `result`; failed items remain individually
+`"success": false`.
+
+If every item in a synchronous request fails with `INSUFFICIENT_FUNDS`, the HTTP status
+is `402 Payment Required`. Top up the account before retrying.
 
 #### Example response (sync success)
 
@@ -356,7 +364,7 @@ x-api-key: YOUR_API_KEY
         "reseller_customer_id": "1",
         "domain": "example12471.com",
         "action": "createDomain",
-        "status": "completed",
+        "status": "processing",
         "processed": false,
         "price": "9.50",
         "total_price": "9.50",
@@ -475,6 +483,21 @@ x-api-key: YOUR_API_KEY
 
 #### Parameters
 - **jobId**: string — *required* (path). Identifier returned by async registration requests. Use this value with `GET /v2.25/domain/jobs/{jobId}` to retrieve processing results.
+
+The outer `state` shows where the job is in processing. Use the `success`,
+`data.status`, and `data.processed` values in each `result` entry to understand the
+domain operation.
+
+Errors:
+- `400` — the `jobId` is invalid.
+- `401` — missing or invalid API key.
+- `403` — the job does not belong to the calling customer.
+- `404` — the job was not found (`Job not found`).
+
+When a registration initially failed but a recovery operation later completed it,
+the job response is refreshed from the final order. The result is returned with
+`success: true` and `data.status: "completed"` instead of preserving the original
+failure flag.
 
 
 #### Example response
@@ -659,11 +682,19 @@ x-api-key: YOUR_API_KEY
 
 #### Parameters
 - **domain**: string — *required*. The fully qualified domain name to query information for.
-- **fromRegistry**: boolean — *optional*, default `false`. Send in the JSON body or as a query parameter (`?fromRegistry=true`). When `true`, the request is sent to the registry (EPP) and returns live registry data. When omitted or `false`, the response is built from our order records (see below).
+- **fromDatabase**: boolean — *optional*, default `false`. Set to `true` in the JSON body or query string to use the customer's stored domain and order data instead of querying the registry.
 
-#### Default behavior (order records)
+#### Default behavior (live registry lookup)
 
-By default, Domain Info is served from our database and does not contact the registry. Use it for fast lookups. The response structure is the same as the registry response, but registry-only fields are empty:
+By default, Domain Info checks that the calling customer owns the domain, then requests a live registry lookup. It waits up to 15 seconds for a result, which may be reused for up to 60 seconds. See [Rate limiting and throttling](#rate-limiting-and-throttling) for pending-lookup limits.
+
+If the lookup has not finished within 15 seconds, the API returns `success: true`, `data: null`, and `classification: "unknown"`. Poll again shortly.
+
+During a deployment, POST requests to this endpoint—including stored-data lookups—return HTTP `503` with `code: "DEPLOYMENT_LOCKED"`. Retry after the deployment completes.
+
+#### Stored-data lookup
+
+The response shape is the same, but registry-only fields are empty:
 
 - `status` is `[]`, `contacts.administrative`, `contacts.technical`, and `contacts.billing` are `null`, `registrant` is `null`, `transferredAt` is `null`, `authInfoRequired` is `null`.
 - `result` is `null`.
@@ -672,18 +703,12 @@ By default, Domain Info is served from our database and does not contact the reg
 
 Which record is used, for the calling customer:
 
-- The domain is in the customer's product records: the response uses the latest order for the domain. If no order exists, it uses the product record: `roid` and `expiresAt` come from the product, `nameServers` is `[]`, and `createdAt` and `updatedAt` come from the product. If the latest order failed and was recovered, its retry order is returned.
+- The domain is in the customer's product records: the response uses the latest order for the domain. If no order exists, it uses the product record: `roid` and `expiresAt` come from the product, `nameServers` is `[]`, and `createdAt` and `updatedAt` come from the product. If the latest order failed and was later recovered, the recovered order is used.
 - The domain is not in product records, but the latest order is `completed`: the response uses that order.
 - The domain is not in product records and the latest order is not `completed` (for example `processing` or `failed`): HTTP `409` with `success: false` and `code: "REGISTRATION_NOT_COMPLETED"`. Retry after registration completes.
 - The domain is neither a product nor an order for this customer: HTTP `403` with `success: false` and `code: "UNAUTHORIZED_ACCESS"`.
 
-Use `fromRegistry=true` when you need the live registry state.
-
-#### Registry lookup (`fromRegistry=true`)
-
-Registry lookups are queued and wait up to 15 seconds for the result. Each customer can have at most 20 registry lookups pending at once. Above that limit, the API returns HTTP `429` with `code: "DOMAIN_INFO_RATE_LIMITED"`. Retry after a short delay. If the lookup has not finished in time, `success` is `true`, `data` is `null`, and `classification` is `unknown`. Call again to get the result. During a deployment, the default lookup still succeeds, but `fromRegistry=true` returns HTTP `503` with `code: "DEPLOYMENT_LOCKED"` until the deployment finishes.
-
-#### Example response (default, from order records)
+#### Example response (stored-data lookup)
 
 ```json
 {
@@ -713,9 +738,7 @@ Registry lookups are queued and wait up to 15 seconds for the result. Each custo
 }
 ```
 
-#### Example response (`fromRegistry=true`)
-
-#### Example response (locked domain)
+#### Example response (default live registry lookup, locked domain)
 
 ```json
 {
@@ -863,7 +886,7 @@ GET /v2.25/tld/products
 x-api-key: YOUR_API_KEY
 ```
 
-This endpoint does not require query parameters. For v2.25, the public catalog is currently static and limited to TLDs `com` and `net` and product types `registration`, `renewal`, and `transfer`. The catalog will expand after additional v2 registry integrations are completed.
+This endpoint does not require query parameters. For v2.25, the public catalog is currently fixed and limited to TLDs `com` and `net` and product types `registration`, `renewal`, and `transfer`. The catalog will expand after additional v2 registry integrations are completed.
 
 #### Example response
 
@@ -970,13 +993,12 @@ x-api-key: YOUR_API_KEY
   requested statuses are changed.
 
 #### Common status and Admin Lock behavior
-- `clientHold` is not supported in the `status` array. The lock and unlock APIs do not
+- `clientHold` is not supported in the `status` array. Lock and unlock requests do not
   add or remove it.
-- If the domain already has `clientHold`, that alone does not make the API skip changes
-  to the supported statuses. The registry may still reject an EPP update under its own
-  rules.
-- Admin Lock is a separate account/domain control, not an EPP status. Lock requests are
-  not blocked by Admin Lock. Unlock requests are rejected with HTTP `403` and code
+- An existing `clientHold` does not stop the supported status changes. The registry may
+  still reject an update under its own rules.
+- Admin Lock is an account-level control, separate from EPP statuses. Lock requests are
+  accepted while Admin Lock is enabled. Unlock requests return HTTP `403` with
   `DOMAIN_ADMIN_LOCKED` while Admin Lock is enabled.
 
 
@@ -1030,14 +1052,7 @@ x-api-key: YOUR_API_KEY
   requested statuses are changed.
 
 #### Common status and Admin Lock behavior
-- `clientHold` is not supported in the `status` array. The lock and unlock APIs do not
-  add or remove it.
-- If the domain already has `clientHold`, that alone does not make the API skip changes
-  to the supported statuses. The registry may still reject an EPP update under its own
-  rules.
-- Admin Lock is a separate account/domain control, not an EPP status. Lock requests are
-  not blocked by Admin Lock. Unlock requests are rejected with HTTP `403` and code
-  `DOMAIN_ADMIN_LOCKED` while Admin Lock is enabled.
+- See [Domain Lock](#domain-lock) for the shared `clientHold` and Admin Lock behavior.
 
 
 #### Example response
@@ -1812,7 +1827,7 @@ This README contains full examples and per-endpoint parameter details below.
 
 ### Rate limiting and throttling
 
-Limits apply concurrently. For a standard authenticated API key, the released service defaults are:
+A request must stay within every limit that applies to it. For a standard authenticated API key, the default limits are:
 
 | Scope | Limit | Applies to |
 | --- | ---: | --- |
@@ -1822,7 +1837,9 @@ Limits apply concurrently. For a standard authenticated API key, the released se
 
 Domain check, registration, renewal, transfer, nameserver changes, contact operations, job status, and domain status use the customer-wide limit rather than the 60-per-endpoint limit. The effective limits for a request are returned in the `x-ratelimit-limit`, `x-ratelimit-remaining`, and `x-ratelimit-reset` response headers.
 
-When a request receives `429 Too Many Requests`, pause and retry with exponential backoff and jitter. Avoid immediate retry loops.
+Domain CHECK and INFO also allow each customer at most 20 pending lookups at once. When exceeded, they return HTTP `429` with `DOMAIN_CHECK_RATE_LIMITED` or `DOMAIN_INFO_RATE_LIMITED`.
+
+For `429 Too Many Requests`, pause before retrying and use exponential backoff with jitter. Avoid immediate retry loops.
 
 ### Asynchronous Processing
 
@@ -1849,7 +1866,7 @@ Treat HTTP status codes first, then inspect the response envelope for details:
 - `403` — insufficient permission. Check account configuration. Do not retry.
 - `404` — resource not found. Verify request path/parameters.
 - `422` — validation error. Inspect `error.details` and correct input.
-- `429` — rate limited. Retry with exponential backoff.
+- `429` — rate limited. Follow the guidance in [Rate limiting and throttling](#rate-limiting-and-throttling).
 - `5xx` — server error. Retry with backoff; if persistent contact support.
 
 ### Common result codes
@@ -1905,10 +1922,13 @@ For complete release history and migration notes, see [CHANGELOG.md](./changelog
   - A: `2302` commonly means the domain already exists at the registry. Clients should treat this as a conflict: do not retry immediately. If you expect the domain to be available, contact Cosmotown support with the domain and the jobId.
 
 - **Q: I submitted a batch and some items succeeded while others failed — how should I handle this?**
-  - A: For sync requests inspect the per-item `result` entries. For async requests poll the job and examine `result` array after sometime.
+  - A: Check each `result` entry and retry or reconcile only failed items. For asynchronous requests, poll the job for the results.
+
+- **Q: A failed registration later completed during recovery. Will Job Status still show failure?**
+  - A: See [Job Status](#job-status); it reports the final result, including registrations completed during recovery.
 
 - **Q: What does the `processed` field mean in responses?**
-  - A: `processed` indicates whether the reseller order has finished processing. `processed: false` means the order was accepted but is not yet complete; check again later.
+  - A: `processed` is `true` once Cosmotown has finished updating your domain records after registration. A successful registration can show `status: "processing"` and `processed: false` until that work completes; poll again shortly.
 
 
 ---
